@@ -4927,6 +4927,27 @@ function bucketCharge(u, kind) { capCharge(u, kind === "study" ? "study" : "less
    vs school tests vs syllabus vs reports vs school records).
    ============================================================ */
 function bkNorm(s) { return String(s || "").toLowerCase().trim(); }
+const SUBJECT_WORDS = ["additional mathematics", "civic education", "computer studies", "religious education", "business studies", "social studies", "home economics", "design and technology", "mathematics", "geography", "chemistry", "biology", "physics", "history", "english", "science", "agriculture", "literature", "commerce", "accounts", "civics", "maths", "math"];
+// What subject is the person actually asking about right now?
+function subjectFromText(t) {
+  const s = bkNorm(t);
+  for (const w of SUBJECT_WORDS) if (s.indexOf(w) > -1) return w === "maths" || w === "math" ? "mathematics" : (w === "civics" ? "civic education" : w);
+  return "";
+}
+// Grade/Form written any way: "Grade 12", "Form 3", "G12", "12"
+function gradeFromText(t) {
+  const m = String(t || "").match(/\b(?:form|grade|g)\s*\.?\s*(\d{1,2})\b/i);
+  return m ? m[1] : "";
+}
+// "Grade 12" and "Form 12" and "12" must all match the same material.
+function bkMatchLevel(field, want) {
+  if (!want) return true;
+  const f = bkNorm(field), w = bkNorm(want);
+  if (!f) return true;
+  const fd = (f.match(/\d+/) || [])[0], wd = (w.match(/\d+/) || [])[0];
+  if (fd && wd) return fd === wd;
+  return f === w || f.indexOf(w) > -1 || w.indexOf(f) > -1;
+}
 // Which document category does this request call for?
 function bucketDocKind(text) {
   const t = bkNorm(text);
@@ -4955,7 +4976,7 @@ function bkFilterChunks(chunks, filter) {
   if (!filter) return chunks;
   const cats = (filter.categories || []).map(bkNorm).filter(Boolean);
   return chunks.filter(c => {
-    if (!bkMatch(c.form, filter.form)) return false;
+    if (!bkMatchLevel(c.form, filter.form)) return false;
     if (!bkMatch(c.subject, filter.subject)) return false;
     if (cats.length) {
       const cc = bkNorm(c.category);
@@ -5152,25 +5173,31 @@ async function teacherChat(env, cfg, bh, uid, p, message, history) {
     return await teacherCoverage(env, cfg, p, subj, frm);
   }
   const useLib = bucketNeedsLibrary(message);
-  const hits = useLib ? await bucketSmart(env, message, { subject: (p.subjects || [])[0] }, 6) : [];
-  const school = useLib ? await schoolEvidence(env, p.school, (p.subjects || [])[0]) : [];
-  const sys = bhPrompt(bh, "SCOPE: Zama for Teachers - teaching support only; politely decline unrelated topics. " + custom
+  const askSubjectT = subjectFromText(message) || (p.subjects || [])[0] || "";
+  const askGradeT = gradeFromText(message) || "";
+  const evT = useLib ? await gatherEvidence(env, cfg, bh, message, { subject: askSubjectT, form: askGradeT }) : { context: "", sources: [], plan: {} };
+  const hits = evT.sources;
+  const school = useLib ? await schoolEvidence(env, p.school, askSubjectT) : [];
+  const sys = bhPrompt(bh, "SCOPE: Zama for Teachers - teaching support only; politely decline unrelated topics. "
+    + "Do not open with a greeting or their name unless this is the first message; never repeat their school name back unless it matters. Get to the point. " + custom
     + (hits.length ? "" : "You have no CONTEXT here, so do not claim to quote the syllabus. ")
     + (school.length ? "School evidence is provided; use it only if it genuinely relates. " : "")
     + "Be practical and brief, and respect the class size.");
-  const msgs = [{ role: "system", content: sys }];
+  const firstMsgT = !p.greeted && !(history && history.length);
+  if (firstMsgT) { try { await fbUpdate(env, "teachers/" + uid, { greeted: true }); } catch (e) {} }
+  const msgs = [{ role: "system", content: sys + (firstMsgT ? "" : " Do NOT greet - continue the conversation naturally.") }];
   (history || []).slice(-6).forEach(h => { if (h && h.role && h.content) msgs.push({ role: h.role === "assistant" ? "assistant" : "user", content: String(h.content).slice(0, 1200) }); });
   msgs.push({ role: "user", content:
-    (hits.length ? "CONTEXT:\n" + bkContext(hits) + "\n\n" : "")
+    (evT.context ? "CONTEXT:\n" + evT.context + "\n\n" : "")
     + (school.length ? "SCHOOL EVIDENCE (" + p.school + "):\n" + bkContext(school) + "\n\n" : "")
-    + (mems.length ? "WHAT I REMEMBER ABOUT THIS TEACHER:\n" + memoryLines(mems, 10) + "\n\n" : "")
+    + (mems.length ? "WHAT I REMEMBER:\n" + memoryLines(mems, 10) + "\n\n" : "")
     + "TEACHER: " + teacherLine(p) + (classSizeNote(p) ? "\n" + classSizeNote(p) : "") + "\n\nQUESTION: " + message });
   const r = await callStandard(env, arenaCfg(cfg, bh, "teachers"), msgs, 1200);
   if (!r.ok) return { ok: false, error: r.error || "generation failed" };
   let learned = [];
   const memJobT = memoryFilter(env, cfg, bh, "teacher", uid, message, r.text);
   if (!(env.__bg && env.__bg(memJobT))) { try { learned = await memJobT; } catch (e) {} }
-  return { ok: true, kind: "chat", text: r.text, sources: bkSources(hits.concat(school)), usedSchool: !!school.length, learned };
+  return { ok: true, kind: "chat", text: r.text, sources: (evT.sources || []).concat(bkSources(school)), usedSchool: !!school.length, searched: evT.plan && evT.plan.reason, learned };
 }
 
 /* ============================================================
@@ -5254,23 +5281,33 @@ async function studentChat(env, cfg, bh, uid, p, message, history) {
   const ob = onboardNext(p, "student");
   if (!ob.complete) return { ok: true, kind: "onboard", question: ob.question, field: ob.field, answered: ob.answered, total: ob.total };
   const useLib = bucketNeedsLibrary(message);
-  const hits = useLib ? await bucketSmart(env, message, { form: p.grade, subject: (p.subjects || [])[0] }, 6) : [];
-  const school = useLib ? await schoolEvidence(env, p.school, (message.match(/\b(mathematics|maths|english|science|biology|chemistry|physics|civic education|history|geography)\b/i) || [])[0]) : [];
+  const askSubject = subjectFromText(message);
+  const askGrade = gradeFromText(message) || p.grade || "";
+  // Filter by what they ACTUALLY asked about. Never force their first profile
+  // subject, or asking about Geography would only ever search Civic Education.
+  const ev = useLib ? await gatherEvidence(env, cfg, bh, message, { form: askGrade, subject: askSubject }) : { context: "", sources: [], plan: {} };
+  const hits = ev.sources;
+  const school = useLib ? await schoolEvidence(env, p.school, askSubject) : [];
   const mems = await memoryLoad(env, "student", uid);
+  const tt = await timetableGet(env, uid);
   const sys = bhPrompt(bh,
     "SCOPE: you are Zama for Students - educational help only. If asked something unrelated to learning, politely say it is outside this arena and offer to help with study instead. "
+    + "NEVER open with a greeting or their name unless this is the very first message of the conversation. Do not repeat their school name back to them; use it only when a school fact is genuinely relevant. Get straight to the teaching. "
+    + (!tt.exists ? "They have no timetable yet: near the end, briefly invite them to build one with you (once only). " : "")
     + "Teach step by step in simple English at the learner's grade, using familiar Zambian examples when they help. "
     + "Never give a straight answer to a practice question - guide them. "
     + (p.learningStyle ? "Preferred learning style: " + p.learningStyle + ". " : "")
     + (p.language ? "Preferred language: " + p.language + ". " : "")
     + (school.length ? "School evidence is provided; mention it ONLY if it genuinely relates to what they asked. " : "")
     + (hits.length ? "" : "You have no CONTEXT for this, so do not claim to quote the syllabus or any paper. "));
-  const msgs = [{ role: "system", content: sys }];
+  const firstMsg = !p.greeted && !(history && history.length);
+  if (firstMsg) { try { await fbUpdate(env, "students/" + uid + "/profile", { greeted: true }); } catch (e) {} }
+  const msgs = [{ role: "system", content: sys + (firstMsg ? " This IS their very first message, so one short greeting using their first name is fine." : " Do NOT greet - continue the conversation naturally.") }];
   (history || []).slice(-8).forEach(h => { if (h && h.role && h.content) msgs.push({ role: h.role === "assistant" ? "assistant" : "user", content: String(h.content).slice(0, 1000) }); });
   msgs.push({ role: "user", content:
-    (hits.length ? "CONTEXT:\n" + bkContext(hits) + "\n\n" : "")
+    (ev.context ? "CONTEXT:\n" + ev.context + "\n\n" : "")
     + (school.length ? "SCHOOL EVIDENCE (" + p.school + "):\n" + bkContext(school) + "\n\n" : "")
-    + (mems.length ? "WHAT I REMEMBER ABOUT THIS STUDENT:\n" + memoryLines(mems, 14) + "\n\n" : "")
+    + (mems.length ? "WHAT I REMEMBER:\n" + memoryLines(mems, 14) + "\n\n" : "")
     + "STUDENT: " + studentLine(p) + "\n\nTHEY SAID: " + message });
   const r = await callStandard(env, arenaCfg(cfg, bh, "students"), msgs, 1100);
   if (!r.ok) return { ok: false, error: r.error || "generation failed" };
@@ -5278,7 +5315,7 @@ async function studentChat(env, cfg, bh, uid, p, message, history) {
   let learned = [];
   const memJob = memoryFilter(env, cfg, bh, "student", uid, message, r.text);
   if (!(env.__bg && env.__bg(memJob))) { try { learned = await memJob; } catch (e) {} }
-  return { ok: true, kind: "chat", text: r.text, sources: bkSources(hits.concat(school)), usedLibrary: !!hits.length, usedSchool: !!school.length, learned, nudges: proactiveNudges(p, mems) };
+  return { ok: true, kind: "chat", text: r.text, sources: (ev.sources || []).concat(bkSources(school)), usedLibrary: !!ev.context, usedSchool: !!school.length, searched: ev.plan && ev.plan.reason, learned, nudges: proactiveNudges(p, mems) };
 }
 
 /* ECZ Time Machine: fresh original questions modelled on real papers. */
@@ -5425,6 +5462,7 @@ function bhDefaults() {
   return {
     systemPrompt: BH_MASTER_PROMPT,
     adminUnlimited: true,
+    kmhUrl: "", kmhKey: "", webFallback: true, semantic: true,
     caps,
     arenas: { students: { enabled: true, provider: "", model: "" }, teachers: { enabled: true, provider: "", model: "" } },
     tokens: { enabled: false, weekly: 450000, daily: 500, perRequest: 50, resetHour: 0, resetMinute: 0, resetSecond: 0, tzOffsetMinutes: 120 },
@@ -5609,7 +5647,9 @@ async function setMembership(env, targetUid, plan, days) {
    An If/Then engine decides what is worth keeping forever.
    ============================================================ */
 const MEM_MAX = 140;
-function memPath(role, uid) { return (role === "teacher" ? "teachers/" : "students/") + uid + "/memory"; }
+// One memory for the whole ecosystem: Main Zama, Students, Teachers and any
+// future arena share it, so nothing is forgotten between screens.
+function memPath(role, uid) { return "memory/" + uid; }
 async function memoryLoad(env, role, uid) {
   let m = null;
   try { m = await fbGet(env, memPath(role, uid)); } catch (e) {}
@@ -6117,6 +6157,164 @@ async function teachStep(env, cfg, bh, uid, p, subject, grade, opts) {
   };
 }
 
+/* ============================================================
+   SEMANTIC ENGINE  —  meaning, not word matching.
+   Two-stage by design so it stays inside free-tier CPU limits:
+     1. BM25 picks ~40 candidates (cheap, no API call)
+     2. embeddings re-rank only those 40 (one small API call)
+   Chunk vectors are embedded ONCE and cached in Firebase, so the
+   cost does not grow with usage. If no embedder is available it
+   degrades quietly to keyword search instead of failing.
+   ============================================================ */
+const ZM_SYNONYMS = {
+  "past paper": ["ecz", "examination paper", "exam paper", "past question"],
+  "test": ["assessment", "quiz", "exercise", "cat"],
+  "syllabus": ["curriculum", "scheme of work", "competence"],
+  "teacher": ["educator", "tutor", "mwalimu"],
+  "learner": ["pupil", "student", "child"],
+  "school": ["secondary", "basic school", "college"],
+  "marks": ["score", "grade", "result", "performance"],
+  "difficult": ["hard", "struggle", "fail", "weak", "poor"],
+  "explain": ["describe", "teach", "show", "help me understand"],
+  "cost": ["price", "how much", "charge", "fee", "k"],
+  "revision": ["revise", "review", "practice", "prepare"]
+};
+function expandQuery(q) {
+  const s = bkNorm(q);
+  const extra = [];
+  Object.keys(ZM_SYNONYMS).forEach(k => {
+    if (s.indexOf(k) > -1) extra.push.apply(extra, ZM_SYNONYMS[k]);
+    else if (ZM_SYNONYMS[k].some(v => s.indexOf(v) > -1)) extra.push(k);
+  });
+  return extra.length ? q + " " + extra.join(" ") : q;
+}
+/* --- embeddings (Workers AI first, then any OpenAI-compatible embedder) --- */
+async function embedTexts(env, cfg, texts) {
+  const list = (texts || []).map(t => String(t || "").slice(0, 1200)).filter(Boolean);
+  if (!list.length) return null;
+  if (cfg.embedEnabled !== false) {
+    const r = await cfAI(env, cfg.embedModel || "@cf/baai/bge-base-en-v1.5", { text: list });
+    if (r.ok && r.out) {
+      const v = r.out.data || r.out.embeddings || r.out.result;
+      if (Array.isArray(v) && v.length === list.length && Array.isArray(v[0])) return v;
+    }
+  }
+  return null;   // no embedder today - caller falls back to keyword ranking
+}
+function cosine(a, b) {
+  if (!a || !b || a.length !== b.length) return 0;
+  let d = 0, na = 0, nb = 0;
+  for (let i = 0; i < a.length; i++) { d += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+  return (na && nb) ? d / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
+}
+async function loadVectors(env, ids) {
+  let all = null;
+  try { all = await fbGet(env, "bucketVec"); } catch (e) {}
+  const out = {};
+  if (all) Object.keys(all).forEach(d => { const n = all[d]; if (n) Object.keys(n).forEach(c => { out[c] = n[c]; }); });
+  return out;
+}
+async function saveVectors(env, pairs) {
+  for (const p of pairs) {
+    try { await fbSet(env, "bucketVec/" + p.docId + "/" + p.id, p.vec); } catch (e) {}
+  }
+}
+/* Hybrid: keyword candidates, then meaning-based re-ranking. */
+async function hybridSearch(env, cfg, chunks, query, k) {
+  const want = k || 6;
+  const candidates = bucketRank(chunks, expandQuery(query), Math.max(want * 6, 30));
+  if (candidates.length <= want) return candidates;
+  const cache = await loadVectors(env, null);
+  const missing = candidates.filter(c => !cache[c.id]).slice(0, 20);   // embed a few new ones per call
+  const qv = await embedTexts(env, cfg, [query]);
+  if (!qv) return candidates.slice(0, want);                            // no embedder -> keyword result
+  if (missing.length) {
+    const mv = await embedTexts(env, cfg, missing.map(c => (c.title ? c.title + ". " : "") + c.text));
+    if (mv) {
+      const pairs = missing.map((c, i) => ({ docId: c.docId, id: c.id, vec: mv[i] }));
+      pairs.forEach(p => { cache[p.id] = p.vec; });
+      if (!(env.__bg && env.__bg(saveVectors(env, pairs)))) { try { await saveVectors(env, pairs); } catch (e) {} }
+    }
+  }
+  const maxBm = candidates.length;
+  const scored = candidates.map((c, i) => {
+    const kw = 1 - (i / maxBm);                       // keyword rank, normalised
+    const sem = cache[c.id] ? cosine(qv[0], cache[c.id]) : 0;
+    return { c, s: cache[c.id] ? (0.35 * kw + 0.65 * sem) : (0.35 * kw) };  // meaning weighted higher
+  });
+  return scored.sort((a, b) => b.s - a.s).slice(0, want).map(x => x.c);
+}
+
+/* ============================================================
+   KNOWLEDGE MANAGER HOUSE (KMH) client
+   Curated Zambian facts living on their own Worker. Zama calls it
+   like a private search engine - the user never has to ask.
+   ============================================================ */
+async function kmhSearch(env, bh, query, k) {
+  const url = bh.kmhUrl || "";
+  if (!url) return { ok: false, results: [] };
+  try {
+    const res = await fetchWithTimeout(url.replace(/\/+$/, "") + "/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + (bh.kmhKey || "") },
+      body: JSON.stringify({ query: String(query).slice(0, 500), k: k || 5, key: bh.kmhKey || "" })
+    }, 12000);
+    if (!res || !res.ok) return { ok: false, results: [] };
+    const d = await res.json();
+    const arr = d.results || d.hits || d.items || [];
+    return { ok: true, results: arr.slice(0, k || 5).map(r => ({
+      title: String(r.title || r.k || "Knowledge").slice(0, 120),
+      text: String(r.text || r.v || r.value || r.content || "").slice(0, 900),
+      source: "KMH"
+    })).filter(x => x.text) };
+  } catch (e) { return { ok: false, results: [] }; }
+}
+
+/* ============================================================
+   AUTONOMOUS SOURCE ROUTER
+   Decides by itself: Bucket House, KMH, the web, or plain reasoning.
+   No "search KMH" or "based on your database" needed.
+   ============================================================ */
+function routeSources(query, bh) {
+  const s = bkNorm(query);
+  const out = { bucket: false, kmh: false, web: false, reason: "" };
+  if (!bucketNeedsLibrary(query)) { out.reason = "small talk"; return out; }
+  const localFact = /\b(price|cost|how much|k\d+|kwacha|where is|located|nearest|contact|address|shop|market|school fees|district|province|petauke|lusaka|ndola|kitwe|livingstone|chipata|kabwe)\b/.test(s);
+  const schooly = /\b(syllabus|curriculum|topic|lesson|exam|ecz|paper|grade|form|marking|competence|revision|homework|test|subject)\b/.test(s);
+  const current = /\b(today|now|current|latest|this (week|month|year)|news|2026|recent|price of|weather)\b/.test(s);
+  out.bucket = schooly || !localFact;
+  out.kmh = !!bh.kmhUrl && (localFact || !schooly);
+  out.web = (bh.webFallback !== false) && current && !schooly;
+  out.reason = [out.bucket ? "library" : "", out.kmh ? "KMH" : "", out.web ? "web" : ""].filter(Boolean).join(" + ") || "reasoning";
+  return out;
+}
+// Gathers evidence from whichever sources the router chose.
+async function gatherEvidence(env, cfg, bh, query, filter) {
+  const plan = routeSources(query, bh);
+  const blocks = [], sources = [];
+  if (plan.bucket) {
+    const all = await bucketLoadChunks(env, null);
+    if (all.length) {
+      const kind = (filter && filter.kind) || bucketDocKind(query);
+      const f = Object.assign({}, filter || {});
+      if (kind && BK_CAT_MAP[kind]) f.categories = BK_CAT_MAP[kind];
+      let pool = bkFilterChunks(all, f);
+      if (pool.length < 3) pool = bkFilterChunks(all, { form: f.form, subject: f.subject });
+      if (pool.length < 3) pool = all;
+      const hits = await hybridSearch(env, cfg, pool, query, 6);
+      if (hits.length) { blocks.push("LIBRARY:\n" + bkContext(hits)); bkSources(hits).forEach(s => sources.push(s)); }
+    }
+  }
+  if (plan.kmh) {
+    const k = await kmhSearch(env, bh, query, 5);
+    if (k.ok && k.results.length) {
+      blocks.push("KNOWLEDGE MANAGER HOUSE:\n" + k.results.map((r, i) => "[" + (i + 1) + "] " + r.title + " — " + r.text).join("\n\n"));
+      k.results.forEach(r => sources.push({ title: r.title, category: "KMH" }));
+    }
+  }
+  return { context: blocks.join("\n\n"), sources, plan };
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") return json({ ok: true });
@@ -6534,6 +6732,50 @@ export default {
           return json({ ok: true, rescheduled: id6 });
         }
 
+        // ---- CHAT PERSISTENCE (never disappears) ----
+        case "/arena/chat/save": {
+          const arena = String(body.arena || "main").slice(0, 20).replace(/[^a-z0-9_-]/gi, "");
+          const cid = String(body.chatId || "").replace(/[^a-zA-Z0-9_-]/g, "") || ("c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+          const msgs = (Array.isArray(body.messages) ? body.messages : []).slice(-200).map(m => ({
+            role: m && m.role === "assistant" ? "assistant" : "user",
+            content: String((m && m.content) || "").slice(0, 8000),
+            at: (m && m.at) || nowMs()
+          })).filter(m => m.content);
+          if (!msgs.length) return json(friendly("Nothing to save."), 400);
+          const title = String(body.title || msgs[0].content).replace(/\s+/g, " ").trim().slice(0, 80);
+          await fbSet(env, "chats/" + uid + "/" + arena + "/" + cid, { id: cid, arena, title, messages: msgs, at: nowMs(), count: msgs.length });
+          return json({ ok: true, chatId: cid, title, count: msgs.length });
+        }
+        case "/arena/chat/list": {
+          const arena = String(body.arena || "").slice(0, 20).replace(/[^a-z0-9_-]/gi, "");
+          let all = null;
+          try { all = await fbGet(env, "chats/" + uid + (arena ? "/" + arena : "")); } catch (e) {}
+          if (!all) return json({ ok: true, chats: [] });
+          let list = [];
+          if (arena) list = Object.values(all);
+          else Object.keys(all).forEach(a => { const n = all[a]; if (n && typeof n === "object") Object.values(n).forEach(c => { if (c && c.id) list.push(c); }); });
+          const q = bkNorm(body.query || "");
+          if (q) list = list.filter(c => bkNorm(c.title).indexOf(q) > -1 || (c.messages || []).some(m => bkNorm(m.content).indexOf(q) > -1));
+          list = list.sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 100)
+            .map(c => ({ id: c.id, arena: c.arena || arena, title: c.title || "Conversation", at: c.at || 0, count: c.count || (c.messages || []).length }));
+          return json({ ok: true, chats: list });
+        }
+        case "/arena/chat/get": {
+          const arena = String(body.arena || "main").slice(0, 20).replace(/[^a-z0-9_-]/gi, "");
+          const cid = String(body.chatId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+          if (!cid) return json(friendly("Which conversation?"), 400);
+          let c = null;
+          try { c = await fbGet(env, "chats/" + uid + "/" + arena + "/" + cid); } catch (e) {}
+          return c ? json({ ok: true, chat: c }) : json({ ok: false, error: "That conversation isn't there." });
+        }
+        case "/arena/chat/delete": {
+          const arena = String(body.arena || "main").slice(0, 20).replace(/[^a-z0-9_-]/gi, "");
+          const cid = String(body.chatId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+          if (!cid) return json(friendly("Which conversation?"), 400);
+          await fbDelete(env, "chats/" + uid + "/" + arena + "/" + cid);
+          return json({ ok: true, deleted: cid });
+        }
+
         // ---- ONBOARDING (#1, #11) ----
         case "/onboard/next": {
           const role = body.role === "teacher" ? "teacher" : "student";
@@ -6664,6 +6906,10 @@ export default {
           if (uid !== ADMIN_UID) return json(friendly("Admin only."), 403);
           const patch = {};
           if (body.systemPrompt !== undefined) patch.systemPrompt = String(body.systemPrompt).slice(0, 6000);
+          if (body.kmhUrl !== undefined) patch.kmhUrl = String(body.kmhUrl).trim().slice(0, 300);
+          if (body.kmhKey !== undefined) patch.kmhKey = String(body.kmhKey).trim().slice(0, 200);
+          if (body.webFallback !== undefined) patch.webFallback = body.webFallback !== false;
+          if (body.semantic !== undefined) patch.semantic = body.semantic !== false;
           if (body.adminUnlimited !== undefined) patch.adminUnlimited = body.adminUnlimited !== false;
           if (body.caps && typeof body.caps === "object") patch.caps = body.caps;
           if (body.arenas && typeof body.arenas === "object") patch.arenas = body.arenas;
